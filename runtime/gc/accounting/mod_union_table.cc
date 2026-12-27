@@ -193,8 +193,13 @@ class AddToReferenceArrayVisitor {
     mirror::Object* ref = ref_ptr->AsMirrorPtr();
     // Only add the reference if it is non null and fits our criteria.
     if (ref != nullptr && mod_union_table_->ShouldAddReference(ref)) {
-      // Push the adddress of the reference.
-      references_->push_back(ref_ptr);
+      if (ref_ptr == nullptr) {
+        LOG(WARNING) << "ModUnionReferenceVisitor: null field reference from obj "
+                     << reinterpret_cast<const void*>(obj) << " offset " << offset.Uint32Value();
+      } else {
+        // Push the adddress of the reference.
+        references_->push_back(ref_ptr);
+      }
     }
   }
 
@@ -382,9 +387,27 @@ void ModUnionTableReferenceCache::UpdateAndMarkReferences(MarkObjectVisitor* vis
     uintptr_t end = start + CardTable::kCardSize;
     space::ContinuousSpace* space =
         heap_->FindContinuousSpaceFromObject(reinterpret_cast<mirror::Object*>(start), false);
-    DCHECK(space != nullptr);
+    if (space == nullptr) {
+      // Card belongs to no continuous space. Keep it dirty and retry next GC
+      // instead of dereferencing null (DCHECK is compiled out in user builds).
+      LOG(WARNING) << "ModUnionTableReferenceCache: no space for card "
+                   << reinterpret_cast<void*>(card) << " range " << reinterpret_cast<void*>(start)
+                   << "-" << reinterpret_cast<void*>(end);
+      new_cleared_cards.insert(card);
+      continue;
+    }
     ContinuousSpaceBitmap* live_bitmap = space->GetLiveBitmap();
     live_bitmap->VisitMarkedRange(start, end, add_visitor);
+    // Strip and report any null entries produced while visiting this card.
+    for (size_t i = 0; i < cards_references.size();) {
+      if (cards_references[i] == nullptr) {
+        LOG(WARNING) << "ModUnionTableReferenceCache: null reference produced for card "
+                     << reinterpret_cast<void*>(card) << " at index " << i;
+        cards_references.erase(cards_references.begin() + i);
+      } else {
+        ++i;
+      }
+    }
     // Update the corresponding references for the card.
     auto found = references_.find(card);
     if (found == references_.end()) {
@@ -414,7 +437,12 @@ void ModUnionTableReferenceCache::UpdateAndMarkReferences(MarkObjectVisitor* vis
     // with the mutators, but handled by rescanning dirty cards.
     bool all_null = true;
     for (mirror::HeapReference<mirror::Object>* obj_ptr : references) {
-      if (obj_ptr->AsMirrorPtr() != nullptr) {
+      if (obj_ptr == nullptr) {
+        // A null entry here crashed concurrent GC at AsMirrorPtr() (fault addr 0).
+        // It carries no marking information, so skip it and log where it was stored.
+        LOG(WARNING) << "ModUnionTableReferenceCache: null reference entry stored for card "
+                     << reinterpret_cast<const void*>(it->first);
+      } else if (obj_ptr->AsMirrorPtr() != nullptr) {
         all_null = false;
         visitor->MarkHeapReference(obj_ptr);
       }
